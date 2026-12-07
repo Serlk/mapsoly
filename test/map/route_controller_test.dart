@@ -316,6 +316,43 @@ void main() {
       expect(route.guiding, isTrue);
     });
 
+    test('a position that keeps leaving the route is not re-planned '
+        'without a pause, and the pause grows', () async {
+      var now = DateTime(2026, 12, 7, 12);
+      route.clock = () => now;
+      final r = await plan();
+      route.startGuidance();
+      route.updateMyPosition(r.shape[2], accuracyM: 5);
+      var k = 0;
+      // Somewhere else each time, three fixes in a row: off the route.
+      Future<int> wander() async {
+        routing.requests.clear();
+        final p = r.shape[2];
+        k++;
+        final away = LatLng(p.latitude + 0.004 * k, p.longitude - 0.003 * k);
+        for (var i = 0; i < 3; i++) {
+          route.updateMyPosition(away, accuracyM: 5);
+        }
+        await settle();
+        return routing.routes.length;
+      }
+
+      expect(await wander(), 1); // the first departure is planned at once
+      now = now.add(const Duration(seconds: 3));
+      expect(await wander(), 0); // 3 s later: too soon
+      now = now.add(const Duration(seconds: 8));
+      expect(await wander(), 1); // 11 s after the first: planned
+      now = now.add(const Duration(seconds: 12));
+      expect(await wander(), 0); // the pause is 20 s now
+      now = now.add(const Duration(seconds: 9));
+      expect(await wander(), 1);
+      // A quiet while later the pause is short again.
+      now = now.add(const Duration(minutes: 10));
+      expect(await wander(), 1);
+      now = now.add(const Duration(seconds: 11));
+      expect(await wander(), 1);
+    });
+
     test('arrival ends in a trip summary', () async {
       final r = await plan();
       route.startGuidance();

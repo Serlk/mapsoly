@@ -250,6 +250,7 @@ class GnssFix {
     this.fixQuality,
     this.satellitesUsed,
     this.satellites = const [],
+    this.networkTime,
   });
 
   /// True when the receiver itself reports a valid position.
@@ -277,6 +278,11 @@ class GnssFix {
   final int? fixQuality;
   final int? satellitesUsed;
   final List<GnssSatellite> satellites;
+
+  /// The time a clock known to be right (the network's) showed at
+  /// [receivedAt]; null when there is no such clock. The receiver's [time]
+  /// is checked against it.
+  final DateTime? networkTime;
 
   bool get hasPosition => valid && lat != null && lon != null;
 

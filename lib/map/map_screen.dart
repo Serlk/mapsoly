@@ -347,6 +347,7 @@ class _MapScreenState extends State<MapScreen> implements MapServices {
   }
 
   PositioningNotifier? _positioning;
+  StreamSubscription<PositionEstimate?>? _networkReference;
 
   /// The "signal map" layer: what the app has collected around the view.
   late final _heat = SignalHeatController(
@@ -505,6 +506,7 @@ class _MapScreenState extends State<MapScreen> implements MapServices {
     _compass?.stop();
     _obd?.dispose();
     _platformPositioning?.release();
+    unawaited(_networkReference?.cancel());
     widget.user.guard.detach();
     final positioning = _positioning;
     if (positioning != null) {
@@ -942,6 +944,15 @@ class _MapScreenState extends State<MapScreen> implements MapServices {
 
   final _steadyAccuracy = SteadyAccuracy();
 
+  /// Whether the map says that the satellites are not believed: this
+  /// app's own check (unless switched off) or the system's.
+  bool get _spoofingShown {
+    final p = _positioning;
+    if (p == null) return false;
+    final own = p.status.spoofingCheck && p.status.spoofingSuspected;
+    return own || (p.systemGnss?.suspect ?? false);
+  }
+
   /// What the glass panels of this screen blur, shared between them.
   final _backdrop = BackdropKey();
 
@@ -1032,13 +1043,19 @@ class _MapScreenState extends State<MapScreen> implements MapServices {
       if (engine != null) {
         // Before anything is collected or sent: the privacy zones.
         widget.user.guard.attach(engine);
-        final notifier = PositioningNotifier(
-          engine,
-          system: Platform.isLinux && widget.testHooks == null
-              ? Titan2GnssService().verdicts
-              : null,
-        )..addListener(_onPosition);
+        final titan = Platform.isLinux && widget.testHooks == null
+            ? Titan2GnssService()
+            : null;
+        final notifier = PositioningNotifier(engine, system: titan?.verdicts)
+          ..addListener(_onPosition);
+        // The system's network position: what the satellites are checked
+        // against when the own database has nothing here.
+        _networkReference = titan?.networkReference.listen(
+          (p) => engine?.systemNetworkPosition = p,
+          onError: (Object _) {},
+        );
         if (!mounted) {
+          await _networkReference?.cancel();
           notifier.dispose();
           if (hooks == null) await engine.dispose();
           return;
@@ -1552,7 +1569,18 @@ class _MapScreenState extends State<MapScreen> implements MapServices {
       );
     }
 
+    // The satellites are not believed: say so on the map, where the
+    // position would otherwise seem to have stopped or turned vague.
+    final spoofed = _spoofingShown;
+    final spoofChip = _GlassButton(
+      icon: Icons.gps_off,
+      label: 'GPS подменён · по сети',
+      accent: true,
+      onTap: _showLocation,
+    );
     return [
+      if (guiding && spoofed)
+        Align(alignment: Alignment.topLeft, child: spoofChip),
       if (!guiding)
         Align(
           alignment: Alignment.topLeft,
@@ -1561,6 +1589,11 @@ class _MapScreenState extends State<MapScreen> implements MapServices {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               TrafficChip(controller: _traffic),
+              if (spoofed)
+                Padding(
+                  padding: const EdgeInsets.only(top: Ui.gap),
+                  child: spoofChip,
+                ),
               if (downloads != null && downloads.active)
                 Padding(
                   padding: const EdgeInsets.only(top: Ui.gap),

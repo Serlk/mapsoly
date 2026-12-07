@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mapsoly/positioning/gnss_reports.dart';
 import 'package:mapsoly/positioning/models.dart';
 import 'package:mapsoly/positioning/nmea.dart';
 import 'package:mapsoly/positioning/sources/nmea_socket_gnss.dart';
@@ -130,5 +131,54 @@ void main() {
     client.destroy();
     await sub.cancel();
     await server.close();
+  });
+
+  test('prefers the raw socket and passes the system\'s lines on', () async {
+    final raw = '${dir.path}/nmea-raw.sock';
+    final filtered = await serve();
+    final source = NmeaSocketGnssSource(
+      paths: [raw, path],
+      maxBackoff: const Duration(milliseconds: 100),
+    );
+    final fixes = <GnssFix>[];
+    final reports = <GnssReport>[];
+    final subs = [
+      source.fixes.listen(fixes.add),
+      source.reports.listen(reports.add),
+    ];
+    // Only the filtered one there: that one is used.
+    await source.start();
+    final first = await filtered.first.timeout(const Duration(seconds: 5));
+    expect(source.path, path);
+    first.destroy();
+    await filtered.close();
+
+    // The raw one appears: taken on the next connection.
+    final rawServer = await ServerSocket.bind(
+      InternetAddress(raw, type: InternetAddressType.unix),
+      0,
+    );
+    final client = await rawServer.first.timeout(const Duration(seconds: 5));
+    expect(source.path, raw);
+    client.write(
+      epoch(30) +
+          s('PMTKSPF,2') +
+          s('PT2SP,suspect,uniform+motion,0,0,,,1,1,2,6,1,6,0,0'),
+    );
+    await client.flush();
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+    expect(fixes, hasLength(1));
+    expect(reports, hasLength(2));
+    expect((reports[0] as JammingSample).indicator, 2);
+    final verdict = reports[1] as SystemGnssReport;
+    expect(verdict.suspect, isTrue);
+    expect(verdict.still, isTrue);
+
+    for (final sub in subs) {
+      await sub.cancel();
+    }
+    await source.dispose();
+    client.destroy();
+    await rawServer.close();
   });
 }

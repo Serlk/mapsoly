@@ -5,6 +5,7 @@ library;
 
 import 'dart:io';
 
+import 'gnss_reports.dart';
 import 'gnss_sanity.dart';
 import 'models.dart';
 
@@ -43,7 +44,8 @@ class PositionJournal {
   static const header =
       'time,lat,lon,acc,speed,course,gnss_time,sats,cn0_mean,cn0_std,'
       'verdict,usable,anomalies,radio_source,radio_lat,radio_lon,radio_acc,'
-      'radio_age_s,out_source,out_lat,out_lon,out_acc';
+      'radio_age_s,out_source,out_lat,out_lon,out_acc,'
+      'system_verdict,system_anomalies';
 
   static String _n(double? v, [int digits = 1]) =>
       v == null ? '' : v.toStringAsFixed(digits);
@@ -55,6 +57,7 @@ class PositionJournal {
     PositionEstimate? radio,
     PositionEstimate? output,
     bool private = false,
+    SystemGnssReport? system,
   }) {
     if (_failed) return;
     final at = fix.receivedAt;
@@ -72,7 +75,8 @@ class PositionJournal {
       _n(health.cn0StdDev),
       health.verdict.name,
       health.usable ? 1 : 0,
-      health.anomalies.map((a) => a.name).join('+'),
+      // The names the system's check uses too, to compare with `$PT2SP`.
+      (health.anomalies.map((a) => a.code).toList()..sort()).join('+'),
       radio?.source.name ?? '',
       hide ? '' : _n(radio?.lat, 6),
       hide ? '' : _n(radio?.lon, 6),
@@ -82,6 +86,8 @@ class PositionJournal {
       hide ? '' : _n(output?.lat, 6),
       hide ? '' : _n(output?.lon, 6),
       _n(output?.accuracyM, 0),
+      system?.verdict ?? '',
+      system?.anomalies.join('+') ?? '',
     ].join(',');
     _write(line);
   }
@@ -93,7 +99,8 @@ class PositionJournal {
         out?.closeSync();
         _out = null;
         final file = File(path);
-        if (file.existsSync() && file.lengthSync() > maxBytes) {
+        if (file.existsSync() &&
+            (file.lengthSync() > maxBytes || !_sameHeader(file))) {
           file.renameSync('$path.1');
         }
         final fresh = !file.existsSync();
@@ -108,6 +115,22 @@ class PositionJournal {
     } on Object {
       // Diagnostics must never get in the way of positioning.
       _failed = true;
+    }
+  }
+
+  /// Whether [file] was begun with today's columns; one of an older
+  /// version is put aside rather than continued with other columns.
+  static bool _sameHeader(File file) {
+    try {
+      final raf = file.openSync();
+      try {
+        final bytes = raf.readSync(header.length + 1);
+        return String.fromCharCodes(bytes).startsWith('$header\n');
+      } finally {
+        raf.closeSync();
+      }
+    } on Object {
+      return false;
     }
   }
 

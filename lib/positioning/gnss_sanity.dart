@@ -7,11 +7,16 @@
 /// sooner or later, and the moment it stops the receiver comes back to where
 /// the device could have got to meanwhile. Rationale and the field data
 /// behind the numbers: docs/positioning.md.
+///
+/// The same scheme runs in the Titan 2 system (`t2-integrity.c`, its
+/// "GNSS-integrity-spec"): on the same data both must reach the same
+/// verdict, and the anomalies carry the same short names ([GnssAnomaly.code]).
 library;
 
 import 'dart:math' as math;
 
 import 'geo.dart';
+import 'gnss_reports.dart';
 import 'models.dart';
 
 /// Individual findings.
@@ -39,6 +44,38 @@ enum GnssAnomaly {
   /// The receiver reports a speed the device itself contradicts: it lies
   /// still, or the vehicle's own speed sensor says otherwise.
   motionMismatch,
+
+  /// The receiver's time is off a clock known to be right (network time).
+  clockMismatch,
+
+  /// The receiver's front end reports interference: a hint, like
+  /// [weakSignal], never a verdict.
+  jamming;
+
+  /// The name shared with the system's check (`$PT2SP`, its journal).
+  String get code => switch (this) {
+    radioMismatch => 'radio',
+    uniformCn0 => 'uniform',
+    positionJump => 'jump',
+    timeJump => 'timejump',
+    weakSignal => 'weak',
+    impossibleMotion => 'motion',
+    motionMismatch => 'still',
+    clockMismatch => 'clock',
+    jamming => 'agc',
+  };
+
+  /// Hints say something may be wrong with the reception; they do not make
+  /// a fix suspect.
+  bool get hint => this == weakSignal || this == jamming;
+
+  /// The anomaly of a system's [code], null for one this app does not know.
+  static GnssAnomaly? ofCode(String code) {
+    for (final a in values) {
+      if (a.code == code) return a;
+    }
+    return null;
+  }
 }
 
 /// Overall verdict.
@@ -103,7 +140,9 @@ class GnssHealth {
   bool get spoofingSuspected => verdict == GnssVerdict.suspect;
 
   /// True when jamming is a plausible explanation for a missing/weak fix.
-  bool get jammingSuspected => anomalies.contains(GnssAnomaly.weakSignal);
+  bool get jammingSuspected =>
+      anomalies.contains(GnssAnomaly.weakSignal) ||
+      anomalies.contains(GnssAnomaly.jamming);
 
   @override
   String toString() =>
@@ -121,6 +160,7 @@ class GnssSanityConfig {
     this.cellMismatchMinM = 5000,
     this.radioMismatchFor = const Duration(seconds: 10),
     this.maxRadioAge = const Duration(seconds: 45),
+    this.maxSystemRadioAge = const Duration(minutes: 15),
     this.confirmAccuracyM = 150,
     this.uniformCn0StdDev = 1.5,
     this.uniformCn0MinSats = 6,
@@ -138,6 +178,17 @@ class GnssSanityConfig {
     this.turnMinSpeedMps = 8,
     this.stillFor = const Duration(seconds: 8),
     this.stillMinSpeedMps = 5,
+    this.stillMoveM = 50,
+    this.motionSkipFixes = 3,
+    this.selfMismatchMps = 8,
+    this.selfMismatchFraction = 0.4,
+    this.selfMismatchCount = 5,
+    this.clockTolerance = const Duration(seconds: 3),
+    this.jammingGain = 13,
+    this.jammingIndicator = 2,
+    this.jammingDropDb = 6,
+    this.jammingWindow = const Duration(minutes: 5),
+    this.jammingCount = 10,
     this.speedMismatchMps = 8,
     this.speedMismatchFraction = 0.4,
     this.speedMismatchCount = 5,
@@ -170,6 +221,11 @@ class GnssSanityConfig {
   /// The contradiction must last this long without a single agreement.
   final Duration radioMismatchFor;
   final Duration maxRadioAge;
+
+  /// The system's network position (Titan 2: GeoClue, every 10 minutes) is
+  /// compared up to this age, and always as a coarse estimate: the speed
+  /// times its age is part of the limit anyway.
+  final Duration maxSystemRadioAge;
 
   /// A radio estimate at least this accurate that agrees with GNSS settles
   /// a doubtful track at once.
@@ -213,6 +269,38 @@ class GnssSanityConfig {
   /// least [stillMinSpeedMps].
   final Duration stillFor;
   final double stillMinSpeedMps;
+
+  /// ... or a position further than this plus 3 accuracies from the last
+  /// trusted one, when that was taken before the device came to rest.
+  final double stillMoveM;
+
+  /// The first fixes after the receiver (re)starts are not checked for
+  /// motion: its first speeds can be wild (34 m/s on a Titan 2 lying on a
+  /// table). Only after a silence: a track that begins with a jump is
+  /// checked at once, or a spoofer jumping now and then would be let off.
+  final int motionSkipFixes;
+
+  /// The receiver's Doppler speed against the speed its positions imply:
+  /// apart by more than the larger of [selfMismatchMps] and
+  /// [selfMismatchFraction] of it, over steps longer than twice the two
+  /// accuracies, [selfMismatchCount] epochs in a row.
+  final double selfMismatchMps;
+  final double selfMismatchFraction;
+  final int selfMismatchCount;
+
+  /// The receiver's time may be this far off network time.
+  final Duration clockTolerance;
+
+  /// Interference, [jammingCount] epochs in a row: a MediaTek L1 gain index
+  /// of [jammingGain] (the engine's own jamming threshold), its indicator at
+  /// [jammingIndicator] or more, or on Android (levels only) the L1 level
+  /// more than [jammingDropDb] below its median over [jammingWindow] while
+  /// L5 does not drop.
+  final int jammingGain;
+  final int jammingIndicator;
+  final double jammingDropDb;
+  final Duration jammingWindow;
+  final int jammingCount;
 
   /// Disagreement with the vehicle's own speed: more than the larger of
   /// [speedMismatchMps] and [speedMismatchFraction] of it, this many epochs
@@ -259,6 +347,13 @@ class _Track {
   _Track(this.startedAt, this.before);
   final DateTime startedAt;
 
+  /// Fixes seen on it so far.
+  int fixes = 0;
+
+  /// Began after a silence (the receiver was off, a tunnel), not after a
+  /// jump: its first speeds may be the receiver's start-up noise.
+  bool afterGap = false;
+
   /// The last trusted fix of the track before this one.
   final _Anchor? before;
 
@@ -284,8 +379,18 @@ class GnssSanityChecker {
   DateTime? _mismatchSince;
   int _uniformRun = 0;
   int _speedRun = 0;
+  int _selfRun = 0;
+  int _jammingRun = 0;
+  DateTime? _jammingCounted;
+  JammingSample? _jamming;
+  DateTime? _jammingAt;
+  final List<(DateTime, double)> _l1Levels = [];
+  final List<(DateTime, double)> _l5Levels = [];
+  SystemGnssReport? _system;
+  DateTime? _systemAt;
   DateTime? _lastFixAt;
   DateTime? _stillSince, _stillAt;
+  _Anchor? _restAnchor;
   double? _externalSpeed;
   DateTime? _externalSpeedAt;
   bool _wasSuspect = false;
@@ -303,8 +408,18 @@ class GnssSanityChecker {
     _mismatchSince = null;
     _uniformRun = 0;
     _speedRun = 0;
+    _selfRun = 0;
+    _jammingRun = 0;
+    _jammingCounted = null;
+    _jamming = null;
+    _jammingAt = null;
+    _l1Levels.clear();
+    _l5Levels.clear();
+    _system = null;
+    _systemAt = null;
     _lastFixAt = null;
     _stillSince = _stillAt = null;
+    _restAnchor = null;
     _externalSpeed = null;
     _externalSpeedAt = null;
     _wasSuspect = false;
@@ -320,6 +435,8 @@ class GnssSanityChecker {
     if (last == null ||
         time.difference(last).abs() > const Duration(seconds: 3)) {
       _stillSince = time;
+      // Where it came to rest: the last trusted place before.
+      _restAnchor = _anchor;
     }
     _stillAt = time;
   }
@@ -328,6 +445,89 @@ class GnssSanityChecker {
   void noteSpeed(double speedMps, DateTime time) {
     _externalSpeed = speedMps;
     _externalSpeedAt = time;
+  }
+
+  /// Interference figures of the receiver at [time] (any part may be
+  /// missing; parts of one epoch arrive in several lines and add up).
+  /// Judged once per epoch by [check].
+  void noteJamming(JammingSample sample, DateTime time) {
+    if (sample.isEmpty) return;
+    final last = _jammingAt;
+    final sameEpoch =
+        last != null &&
+        time.difference(last).abs() < const Duration(milliseconds: 900);
+    _jamming = sameEpoch ? _jamming?.merge(sample) ?? sample : sample;
+    _jammingAt = time;
+    if (sample.android) {
+      void keep(List<(DateTime, double)> list, double? db) {
+        if (db == null) return;
+        list.add((time, db));
+        list.removeWhere((e) => time.difference(e.$1) > config.jammingWindow);
+      }
+
+      keep(_l1Levels, sample.l1Db);
+      keep(_l5Levels, sample.l5Db);
+    }
+  }
+
+  /// The system's own verdict on the epoch before [time] (Titan 2:
+  /// `$PT2SP`). Its inputs are partly ones this app has not got (the
+  /// system's network position, accelerometer, NTP clock): when it finds
+  /// the fixes suspect for one of those reasons, so does this check. Its
+  /// rest flag and interference figures are taken as inputs too.
+  void noteSystem(SystemGnssReport report, DateTime time) {
+    _system = report;
+    _systemAt = time;
+    if (report.still == true) noteStill(time);
+    if (!report.jamming.isEmpty) noteJamming(report.jamming, time);
+    if (!report.suspect) return;
+    for (final code in report.anomalies) {
+      final a = switch (code) {
+        'radio' => GnssAnomaly.radioMismatch,
+        'still' => GnssAnomaly.motionMismatch,
+        'clock' => GnssAnomaly.clockMismatch,
+        _ => null,
+      };
+      if (a != null) _active[a] = time;
+    }
+  }
+
+  /// The system's last report, while it is about the current epochs.
+  SystemGnssReport? systemReportAt(DateTime now) {
+    final at = _systemAt;
+    return at != null && now.difference(at).abs() <= const Duration(seconds: 5)
+        ? _system
+        : null;
+  }
+
+  static double _median(List<(DateTime, double)> list) {
+    final v = [for (final e in list) e.$2]..sort();
+    return v[v.length ~/ 2];
+  }
+
+  /// Whether the receiver's front end shows interference now.
+  bool _jammed(DateTime now) {
+    final j = _jamming, at = _jammingAt;
+    if (j == null ||
+        at == null ||
+        now.difference(at).abs() > const Duration(seconds: 3)) {
+      return false;
+    }
+    final cfg = config;
+    if ((j.indicator ?? 0) >= cfg.jammingIndicator) return true;
+    if (j.l1Gain == cfg.jammingGain && j.l1Mode != 3) return true;
+    if (j.android && j.l1Db != null && _l1Levels.length >= 30) {
+      final dropL1 = _median(_l1Levels) - j.l1Db!;
+      final dropL5 = j.l5Db != null && _l5Levels.length >= 30
+          ? _median(_l5Levels) - j.l5Db!
+          : 0.0;
+      // More negative = more power at the input: an L1 jammer pulls L1
+      // down and leaves L5 alone.
+      if (dropL1 > cfg.jammingDropDb && dropL5 < cfg.jammingDropDb / 2) {
+        return true;
+      }
+    }
+    return false;
   }
 
   Duration _hold(GnssAnomaly a) => switch (a) {
@@ -399,9 +599,44 @@ class GnssSanityChecker {
 
   /// Checks [fix]. [radio] is the current Wi-Fi/cell estimate if any; it
   /// must be independent of GNSS (it is: it only uses the database).
-  GnssHealth check(GnssFix fix, {PositionEstimate? radio}) {
+  ///
+  /// [systemRadio] is the operating system's own network position (Titan 2:
+  /// GeoClue's, refreshed every 10 minutes); it stands in, as a coarse
+  /// estimate, when [radio] is missing or stale.
+  GnssHealth check(
+    GnssFix fix, {
+    PositionEstimate? radio,
+    PositionEstimate? systemRadio,
+  }) {
     final now = fix.receivedAt;
     final cfg = config;
+    var coarseOnly = false;
+    if (radio == null ||
+        now.difference(radio.timestamp).abs() > cfg.maxRadioAge) {
+      if (systemRadio != null &&
+          now.difference(systemRadio.timestamp).abs() <=
+              cfg.maxSystemRadioAge) {
+        radio = systemRadio;
+        coarseOnly = true;
+      } else {
+        radio = null;
+      }
+    }
+
+    // --- interference (a hint), counted once per epoch -------------------
+    if (_jammingCounted == null ||
+        now.difference(_jammingCounted!).abs() >=
+            const Duration(milliseconds: 500)) {
+      _jammingCounted = now;
+      if (_jammed(now)) {
+        if (++_jammingRun >= cfg.jammingCount) {
+          _active[GnssAnomaly.jamming] = now;
+        }
+      } else {
+        _jammingRun = 0;
+        _active.remove(GnssAnomaly.jamming);
+      }
+    }
 
     // --- C/N0 statistics -------------------------------------------------
     var signals = [
@@ -423,8 +658,31 @@ class GnssSanityChecker {
       }
       std = math.sqrt(v / signals.length);
     }
-    if (signals.length >= cfg.uniformCn0MinSats &&
-        std! < cfg.uniformCn0StdDev) {
+    // The same per constellation (and signal): the levels of different
+    // constellations differ, and a spoofer of several of them shows up in
+    // each one while their mix still looks like a sky (27.11: 2.4 dB-Hz
+    // altogether, 0.7-1.1 within each).
+    final perSystem = <(GnssSystem, int?), List<double>>{};
+    for (final sat in fix.satellites) {
+      final c = sat.cn0;
+      if (c == null || c <= 0) continue;
+      (perSystem[(sat.system, sat.signalId)] ??= []).add(c);
+    }
+    var uniformSystem = false;
+    for (final list in perSystem.values) {
+      if (list.length < cfg.uniformCn0MinSats) continue;
+      final m = list.reduce((a, b) => a + b) / list.length;
+      var v = 0.0;
+      for (final c in list) {
+        v += (c - m) * (c - m);
+      }
+      if (math.sqrt(v / list.length) < cfg.uniformCn0StdDev) {
+        uniformSystem = true;
+      }
+    }
+    if ((signals.length >= cfg.uniformCn0MinSats &&
+            std! < cfg.uniformCn0StdDev) ||
+        uniformSystem) {
       if (++_uniformRun >= cfg.uniformCn0Count) {
         _active[GnssAnomaly.uniformCn0] = now;
       }
@@ -462,10 +720,11 @@ class GnssSanityChecker {
       final p = _prev;
       var track = _track;
       var broke = track == null || p == null;
+      var gap = broke;
       if (!broke) {
         final dt = _dt(p, fix);
         if (dt > _seconds(cfg.trackGap)) {
-          broke = true;
+          broke = gap = true;
         } else if (dt > 0) {
           final d = haversineM(p.lat!, p.lon!, fix.lat!, fix.lon!);
           final v = math.max(p.speedMps ?? 0, fix.speedMps ?? 0);
@@ -484,10 +743,11 @@ class GnssSanityChecker {
         final before = _anchor;
         final wary =
             (track != null && track.candidate) ||
-            _active.keys.any((a) => a != GnssAnomaly.weakSignal);
-        track = _track = _Track(now, before);
+            _active.keys.any((a) => !a.hint);
+        track = _track = _Track(now, before)..afterGap = gap;
         _mismatchSince = null;
         _speedRun = 0;
+        _selfRun = 0;
         if (before != null) {
           if (!_reachable(before, fix, now, wary: wary)) {
             track.candidate = true;
@@ -506,10 +766,30 @@ class GnssSanityChecker {
             _active.remove(GnssAnomaly.motionMismatch);
           }
         }
-      } else if (p != null) {
+      } else if (p != null &&
+          (!track!.afterGap || track.fixes >= cfg.motionSkipFixes)) {
         // --- can a vehicle move like this? -------------------------------
         final dt = _dt(p, fix);
         final v1 = p.speedMps, v2 = fix.speedMps;
+        if (dt > 0 && dt <= 3 && v2 != null) {
+          // The receiver's Doppler speed against where its positions went.
+          final d = haversineM(p.lat!, p.lon!, fix.lat!, fix.lon!);
+          final step = math.max(dt, 0.5);
+          final apart = (d / step - v2).abs();
+          final acc = (p.accuracyM ?? 10) + (fix.accuracyM ?? 10);
+          if (apart >
+                  math.max(
+                    cfg.selfMismatchMps,
+                    cfg.selfMismatchFraction * v2,
+                  ) &&
+              math.max(d, v2 * dt) > 2 * acc) {
+            if (++_selfRun >= cfg.selfMismatchCount) {
+              _active[GnssAnomaly.impossibleMotion] = now;
+            }
+          } else {
+            _selfRun = 0;
+          }
+        }
         if (dt > 0 && dt <= 3 && v1 != null && v2 != null) {
           // Receivers report at 1-2 Hz; a shorter interval is a late epoch.
           final step = math.max(dt, 0.5);
@@ -528,18 +808,35 @@ class GnssSanityChecker {
         }
       }
       track!;
+      track.fixes++;
       _clockOffset = offset ?? _clockOffset;
+
+      // --- the receiver's time against a clock known to be right ---------
+      final t = fix.time, net = fix.networkTime;
+      if (t != null &&
+          net != null &&
+          t.difference(net).abs() > cfg.clockTolerance) {
+        _active[GnssAnomaly.clockMismatch] = now;
+      }
 
       // --- does the device itself agree about the speed? -----------------
       final speed = fix.speedMps;
       final stillAt = _stillAt, stillSince = _stillSince;
-      if (speed != null &&
-          speed >= cfg.stillMinSpeedMps &&
-          stillAt != null &&
+      if (stillAt != null &&
           stillSince != null &&
           now.difference(stillAt).abs() <= const Duration(seconds: 3) &&
           stillAt.difference(stillSince) >= cfg.stillFor) {
-        _active[GnssAnomaly.motionMismatch] = now;
+        // Lying still, yet moving fast, or gone from where it lay down.
+        final anchor = _restAnchor;
+        final strayed =
+            anchor != null &&
+            !anchor.fix.receivedAt.isAfter(stillSince) &&
+            haversineM(anchor.fix.lat!, anchor.fix.lon!, fix.lat!, fix.lon!) >
+                cfg.stillMoveM +
+                    3 * ((fix.accuracyM ?? 10) + (anchor.fix.accuracyM ?? 10));
+        if ((speed != null && speed >= cfg.stillMinSpeedMps) || strayed) {
+          _active[GnssAnomaly.motionMismatch] = now;
+        }
       }
       final ext = _externalSpeed, extAt = _externalSpeedAt;
       if (speed != null &&
@@ -565,8 +862,7 @@ class GnssSanityChecker {
           now.difference(_history.first.receivedAt) > cfg.maxRadioAge) {
         _history.removeAt(0);
       }
-      if (radio != null &&
-          now.difference(radio.timestamp).abs() <= cfg.maxRadioAge) {
+      if (radio != null) {
         // Compare with where the receiver was when the scan was taken.
         var ref = fix;
         var lag = now.difference(radio.timestamp).abs();
@@ -579,6 +875,7 @@ class GnssSanityChecker {
         }
         final d = haversineM(ref.lat!, ref.lon!, radio.lat, radio.lon);
         final coarse =
+            coarseOnly ||
             radio.source == PositionSource.cell ||
             radio.transmittersUsed == 1 ||
             radio.accuracyM > cfg.confirmAccuracyM;
@@ -617,10 +914,8 @@ class GnssSanityChecker {
     }
 
     // Expire held anomalies.
-    _active.removeWhere(
-      (a, at) => a != GnssAnomaly.weakSignal && now.difference(at) > _hold(a),
-    );
-    final signature = _active.keys.any((a) => a != GnssAnomaly.weakSignal);
+    _active.removeWhere((a, at) => !a.hint && now.difference(at) > _hold(a));
+    final signature = _active.keys.any((a) => !a.hint);
     final anomalies = Set.of(_active.keys);
 
     final track = _track;

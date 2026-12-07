@@ -2,10 +2,12 @@ package dev.mapsoly.mapsoly
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.location.GnssMeasurementsEvent
 import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.location.OnNmeaMessageListener
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -26,7 +28,13 @@ import io.flutter.plugin.common.EventChannel
  *    as flat lists `[constellation, svid, cn0, elevation, azimuth, used]`;
  *  - no `lat`: the receiver is on but has no position (sent with a status
  *    report when the last fix is older than a few seconds);
- *  - `off`: the satellite provider was disabled.
+ *  - `off`: the satellite provider was disabled;
+ *  - with a fix, `net`: the network's time at `at` (Android 13+, when the
+ *    device has network time), to check the receiver's clock against;
+ *  - `agc`: `[L1 dB, L5 dB]` (either may be null), the front end's gain
+ *    control levels (Android 13+), at most once a second;
+ *  - `nmea`: a receiver line about interference (`$PMTKAGC`, `$PMTKAG5`,
+ *    `$PMTKSPF`, `$PMTKNMA`), from MediaTek receivers that write them.
  *
  * Listening starts with the Dart subscription and stops with it. Without
  * the permission the stream reports the error `permission`.
@@ -39,6 +47,68 @@ class LocationBridge(context: Context, messenger: BinaryMessenger) :
     private var sink: EventChannel.EventSink? = null
     private var satellites: List<List<Any?>> = emptyList()
     private var lastFixAt = 0L
+    private var lastAgcAt = 0L
+
+    /**
+     * The levels of the receiver's automatic gain control by band: a jammer
+     * on L1 pulls the L1 level down and leaves L5 alone (Android 13+).
+     */
+    private val measurements: GnssMeasurementsEvent.Callback? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            object : GnssMeasurementsEvent.Callback() {
+                override fun onGnssMeasurementsReceived(event: GnssMeasurementsEvent) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastAgcAt < 900) return
+                    var l1 = 0.0
+                    var n1 = 0
+                    var l5 = 0.0
+                    var n5 = 0
+                    for (agc in event.gnssAutomaticGainControls) {
+                        val mhz = agc.carrierFrequencyHz / 1e6
+                        if (mhz in 1559.0..1610.0) {
+                            l1 += agc.levelDb
+                            n1++
+                        } else if (mhz in 1164.0..1189.0) {
+                            l5 += agc.levelDb
+                            n5++
+                        }
+                    }
+                    if (n1 == 0 && n5 == 0) return
+                    lastAgcAt = now
+                    val levels = listOf(if (n1 > 0) l1 / n1 else null, if (n5 > 0) l5 / n5 else null)
+                    main.post { sink?.success(mapOf("agc" to levels)) }
+                }
+            }
+        } else {
+            null
+        }
+
+    /**
+     * MediaTek receivers can write their interference figures into the NMEA
+     * stream. Every NMEA line of the receiver crosses into this process while
+     * a listener is registered, so it is kept only if such lines turn up in
+     * the first [NMEA_TRIAL_MS].
+     */
+    private var nmeaStarted = 0L
+    private var nmeaUseful = false
+    private val nmea = OnNmeaMessageListener { message, _ ->
+        if (message.startsWith("\$PMTKAGC") || message.startsWith("\$PMTKAG5") ||
+            message.startsWith("\$PMTKSPF") || message.startsWith("\$PMTKNMA")
+        ) {
+            nmeaUseful = true
+            sink?.success(mapOf("nmea" to message.trim()))
+        } else if (!nmeaUseful && SystemClock.elapsedRealtime() - nmeaStarted > NMEA_TRIAL_MS) {
+            stopNmea()
+        }
+    }
+
+    private fun stopNmea() {
+        try {
+            manager.removeNmeaListener(nmea)
+        } catch (e: Exception) {
+            // Not registered.
+        }
+    }
 
     /**
      * The Android emulator ("ranchu") invents a sky: a handful of satellites,
@@ -111,6 +181,19 @@ class LocationBridge(context: Context, messenger: BinaryMessenger) :
                 @Suppress("DEPRECATION")
                 manager.registerGnssStatusCallback(statusCallback, main)
             }
+            // Extras for the spoofing and jamming checks: not worth failing for.
+            try {
+                measurements?.let { manager.registerGnssMeasurementsCallback(it, main) }
+            } catch (e: Exception) {
+                // No measurements on this device.
+            }
+            try {
+                nmeaStarted = SystemClock.elapsedRealtime()
+                nmeaUseful = false
+                manager.addNmeaListener(nmea, main)
+            } catch (e: Exception) {
+                // No NMEA on this device.
+            }
         } catch (e: SecurityException) {
             sink = null
             stop()
@@ -132,6 +215,12 @@ class LocationBridge(context: Context, messenger: BinaryMessenger) :
         } catch (e: Exception) {
             // Never registered: nothing to undo.
         }
+        try {
+            measurements?.let { manager.unregisterGnssMeasurementsCallback(it) }
+        } catch (e: Exception) {
+            // Never registered.
+        }
+        stopNmea()
         satellites = emptyList()
     }
 
@@ -149,10 +238,33 @@ class LocationBridge(context: Context, messenger: BinaryMessenger) :
         // stamps it on the monotonic clock, and messages to the Dart side
         // can queue up for seconds while the app is busy. Two fixes that
         // arrive together must not look like one jump.
-        event["at"] = System.currentTimeMillis() -
+        val at = System.currentTimeMillis() -
             (SystemClock.elapsedRealtimeNanos() - location.elapsedRealtimeNanos) / 1_000_000
+        event["at"] = at
+        networkOffsetMs()?.let { event["net"] = at + it }
         event["sats"] = satellites
         sink?.success(event)
+    }
+
+    private var offsetMs: Long? = null
+    private var offsetAt = 0L
+
+    /**
+     * Network time minus this device's clock, looked up once a minute; null
+     * where the device has no network time (before Android 13 the question
+     * cannot be asked).
+     */
+    private fun networkOffsetMs(): Long? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        val now = SystemClock.elapsedRealtime()
+        if (offsetAt != 0L && now - offsetAt < 60_000) return offsetMs
+        offsetAt = now
+        offsetMs = try {
+            SystemClock.currentNetworkTimeClock().millis() - System.currentTimeMillis()
+        } catch (e: Exception) {
+            null // DateTimeException: no network time yet
+        }
+        return offsetMs
     }
 
     override fun onProviderEnabled(provider: String) {}
@@ -165,5 +277,9 @@ class LocationBridge(context: Context, messenger: BinaryMessenger) :
 
     @Deprecated("Deprecated in Java")
     override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {
+    }
+
+    private companion object {
+        const val NMEA_TRIAL_MS = 10_000L
     }
 }

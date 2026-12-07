@@ -25,27 +25,37 @@ enum CellBackendMode { cellInfo, locationMethod, locationProperty, none }
 ///  3. the `Location` property - same data, but ModemManager only fills it
 ///     when `SignalsLocation` is true.
 ///
-/// A method that fails with Unsupported / AccessDenied / Unauthorized is not
-/// retried for [retryUnsupportedAfter], to avoid hammering the bus.
+/// A method the modem does not have (`Unsupported`) is not tried again for
+/// [retryUnsupportedAfter]. A refusal (AccessDenied / Unauthorized) is tried
+/// again after [retryDeniedAfter] only: the policy that grants these calls
+/// can arrive after the app has started.
 ///
-/// State on the Titan 2 on 2026-11-26 (see docs/positioning.md):
-///  * root: GetCellInfo -> `Core.Unsupported`; GetLocation works.
-///  * serlk: GetCellInfo -> D-Bus `AccessDenied` (bus policy), GetLocation ->
-///    `Core.Unauthorized` (polkit action `...ModemManager1.Location`), the
-///    `Location` property is empty. So the app gets no cell data today.
+/// State on the Titan 2 since 2026-11-28 (see docs/positioning.md): for the
+/// session user both GetCellInfo (serving and neighbour cells, TA, RSRP) and
+/// GetLocation work (polkit rules for the plugdev group).
 class ModemManagerCellSource implements CellSource {
   ModemManagerCellSource({
     DBusClient? client,
     this.retryUnsupportedAfter = const Duration(minutes: 5),
+    this.retryDeniedAfter = const Duration(seconds: 30),
   }) : _client = client ?? DBusClient.system(),
        _ownsClient = client == null;
 
   final DBusClient _client;
   final bool _ownsClient;
   final Duration retryUnsupportedAfter;
+  final Duration retryDeniedAfter;
 
-  final Map<String, DateTime> _cellInfoFailed = {};
-  final Map<String, DateTime> _getLocationFailed = {};
+  /// When a method last failed, and for how long it is left alone.
+  final Map<String, (DateTime, Duration)> _cellInfoFailed = {};
+  final Map<String, (DateTime, Duration)> _getLocationFailed = {};
+
+  Duration _pause(DBusMethodResponseException e) {
+    final name = e.response.errorName;
+    return name.contains('AccessDenied') || name.contains('Unauthorized')
+        ? retryDeniedAfter
+        : retryUnsupportedAfter;
+  }
 
   /// Result of the last poll, by modem object path.
   final Map<String, CellBackendMode> lastMode = {};
@@ -56,9 +66,9 @@ class ModemManagerCellSource implements CellSource {
   @override
   String get backend => 'ModemManager';
 
-  bool _skip(Map<String, DateTime> failed, String path) {
-    final t = failed[path];
-    return t != null && DateTime.now().difference(t) < retryUnsupportedAfter;
+  bool _skip(Map<String, (DateTime, Duration)> failed, String path) {
+    final f = failed[path];
+    return f != null && DateTime.now().difference(f.$1) < f.$2;
   }
 
   @override
@@ -116,7 +126,7 @@ class ModemManagerCellSource implements CellSource {
           mode = CellBackendMode.cellInfo;
           _cellInfoFailed.remove(path.value);
         } on DBusMethodResponseException catch (e) {
-          _cellInfoFailed[path.value] = DateTime.now();
+          _cellInfoFailed[path.value] = (DateTime.now(), _pause(e));
           lastError[path.value] = 'GetCellInfo: ${e.response.errorName}';
         }
       }
@@ -135,7 +145,7 @@ class ModemManagerCellSource implements CellSource {
             mode = CellBackendMode.locationMethod;
             _getLocationFailed.remove(path.value);
           } on DBusMethodResponseException catch (e) {
-            _getLocationFailed[path.value] = DateTime.now();
+            _getLocationFailed[path.value] = (DateTime.now(), _pause(e));
             lastError[path.value] =
                 '${lastError[path.value] ?? ''}; '
                 'GetLocation: ${e.response.errorName}';

@@ -258,4 +258,37 @@ void main() {
     await engine.dispose();
     await source.dispose();
   });
+
+  test('network time and the side reports of the location stream', () {
+    final now = DateTime.utc(2026, 12, 7, 12);
+    final at = now.millisecondsSinceEpoch - 500;
+    final fix = fixFromAndroid({
+      'lat': 10.0,
+      'lon': 20.0,
+      'time': at,
+      'at': at,
+      'net': at + 2000, // the device's clock is 2 s slow
+      'sats': <Object>[],
+    }, now);
+    expect(
+      fix.networkTime!.difference(fix.receivedAt),
+      const Duration(seconds: 2),
+    );
+    expect(fixFromAndroid({'lat': 10.0, 'lon': 20.0}, now).networkTime, isNull);
+
+    final agc =
+        reportFromAndroid({
+              'agc': [-3.5, null],
+            })!
+            as JammingSample;
+    expect(agc.l1Db, -3.5);
+    expect(agc.l5Db, isNull);
+    expect(agc.android, isTrue);
+    final line =
+        reportFromAndroid({'nmea': '\$PMTKSPF,2*${nmeaChecksum('PMTKSPF,2')}'})!
+            as JammingSample;
+    expect(line.indicator, 2);
+    expect(reportFromAndroid({'nmea': '\$GPGGA,broken'}), isNull);
+    expect(reportFromAndroid({'lat': 1.0}), isNull);
+  });
 }

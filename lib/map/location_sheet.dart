@@ -96,6 +96,9 @@ class LocationSheet extends StatelessWidget {
               'Похоже на подмену GPS — спутники не используются'
                   '${spoofingReason(status.gnssHealth.anomalies)}',
             if (status.jammingSuspected) 'Похоже на глушение GPS',
+            if (status.systemReport case final r?
+                when r.excludedConstellations != 0)
+              'Система исключила из решения: ${r.excludedNames.join(', ')}',
             if (status.onlineError != null) 'Онлайн-уточнение не отвечает',
             if (status.privateArea)
               'Вы в безопасной зоне: сбор базы и онлайн-уточнение '
@@ -183,6 +186,7 @@ String spoofingReason(Set<GnssAnomaly> anomalies) {
     GnssAnomaly.positionJump: 'позиция перескочила в другое место',
     GnssAnomaly.radioMismatch: 'не сходится с Wi-Fi и сотами',
     GnssAnomaly.uniformCn0: 'все спутники слышны одинаково',
+    GnssAnomaly.clockMismatch: 'время спутников расходится с сетевым',
   };
   for (final e in reasons.entries) {
     if (anomalies.contains(e.key)) return ': ${e.value}';

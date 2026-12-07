@@ -7,6 +7,7 @@ import 'dart:io';
 
 import 'estimator.dart';
 import 'fusion.dart';
+import 'gnss_reports.dart';
 import 'gnss_sanity.dart';
 import 'importers.dart';
 import 'journal.dart';
@@ -85,6 +86,7 @@ class PositioningStatus {
     this.wifiCellConflict = false,
     this.privateArea = false,
     this.spoofingCheck = true,
+    this.systemReport,
   });
 
   final bool running;
@@ -115,6 +117,10 @@ class PositioningStatus {
   /// False when the user has switched the spoofing check off: the verdict
   /// in [gnssHealth] is then only shown, not acted on.
   final bool spoofingCheck;
+
+  /// The operating system's own verdict on the latest epoch (Titan 2:
+  /// `$PT2SP`), null where there is none.
+  final SystemGnssReport? systemReport;
 
   /// True when the check suspects spoofing (GNSS is then ignored, unless
   /// the check is switched off).
@@ -177,7 +183,7 @@ class PositioningEngine {
   /// [dbPath].
   factory PositioningEngine.linux({
     required String dbPath,
-    String gnssSocketPath = '/run/t2-gnss/nmea.sock',
+    String? gnssSocketPath,
     PositioningConfig config = const PositioningConfig(),
   }) {
     final db = LocationDb.open(dbPath);
@@ -213,6 +219,7 @@ class PositioningEngine {
   bool _wardriving;
   Timer? _wifiTimer, _cellTimer, _outTimer;
   StreamSubscription<GnssFix>? _gnssSub;
+  StreamSubscription<GnssReport>? _reportSub;
   bool _wifiBusy = false, _cellBusy = false, _onlineBusy = false;
   Future<void>? _wifiPoll, _cellPoll;
 
@@ -348,6 +355,9 @@ class PositioningEngine {
     final g = gnss;
     if (g != null) {
       _gnssSub = g.fixes.listen(_onGnss);
+      if (g is GnssReportSource) {
+        _reportSub = (g as GnssReportSource).reports.listen(_onReport);
+      }
       await g.start();
     }
     _wifiTimer = Timer.periodic(config.wifiScanInterval, (_) => _pollWifi());
@@ -368,6 +378,8 @@ class PositioningEngine {
     _outTimer?.cancel();
     await _gnssSub?.cancel();
     _gnssSub = null;
+    await _reportSub?.cancel();
+    _reportSub = null;
     await gnss?.stop();
     _collector.reset();
     _publishStatus();
@@ -528,7 +540,9 @@ class PositioningEngine {
       cells: _lastCells,
       now: now,
     );
-    final best = _radio.best;
+    // Nothing from the own database: the system's network position, while
+    // it is young, rather than nothing at all.
+    final best = _radio.best ?? _freshSystemRadio();
     if (best != null) {
       // Polls are more frequent than real scans; feeding the very same fix
       // again and again would only convince the filter that we stand still.
@@ -596,16 +610,51 @@ class PositioningEngine {
     }();
   }
 
+  /// The operating system's own network position (Titan 2: GeoClue's,
+  /// refreshed about every 10 minutes); null where there is none. The
+  /// spoofing check compares the satellites with it (as a coarse estimate)
+  /// when this app's own database has nothing, and while it is young it
+  /// stands in for a position from the database.
+  PositionEstimate? get systemNetworkPosition => _systemRadio;
+  PositionEstimate? _systemRadio;
+  set systemNetworkPosition(PositionEstimate? position) {
+    _systemRadio = position;
+    if (position != null && _running) _afterObservations(wifiChanged: false);
+  }
+
+  /// A system network position this young may be used as a position.
+  static const _systemRadioFresh = Duration(minutes: 3);
+
+  PositionEstimate? _freshSystemRadio() {
+    final p = _systemRadio;
+    if (p == null || _now().difference(p.timestamp) > _systemRadioFresh) {
+      return null;
+    }
+    return p;
+  }
+
+  void _onReport(GnssReport report) {
+    final now = _now();
+    switch (report) {
+      case SystemGnssReport():
+        _sanity.noteSystem(report, now);
+      case JammingSample():
+        _sanity.noteJamming(report, now);
+    }
+  }
+
   void _onGnss(GnssFix fix) {
     _lastFix = fix;
     final radio = _radio.best;
-    final health = _sanity.check(fix, radio: radio);
+    final system = _systemRadio;
+    final health = _sanity.check(fix, radio: radio, systemRadio: system);
     journal?.gnss(
       fix,
       health,
-      radio: radio,
+      radio: radio ?? system,
       output: _current,
       private: inPrivateArea,
+      system: _sanity.systemReportAt(fix.receivedAt),
     );
     if (!_spoofingCheck) {
       // The user's call: the receiver is taken at its word.
@@ -623,7 +672,7 @@ class PositioningEngine {
         // it simply carries on without the satellites.
         _filter.reset();
         _lastFedKey = null;
-        final seed = radio ?? health.fallback;
+        final seed = radio ?? health.fallback ?? _freshSystemRadio();
         if (seed != null) {
           _filter.addPosition(seed);
           _lastFedAt = _now();
@@ -669,6 +718,9 @@ class PositioningEngine {
       wifiCellConflict: _radio.wifiCellConflict,
       privateArea: inPrivateArea,
       spoofingCheck: _spoofingCheck,
+      systemReport: _lastFix == null
+          ? null
+          : _sanity.systemReportAt(_lastFix!.receivedAt),
     );
     if (!_statuses.isClosed) _statuses.add(_status);
   }

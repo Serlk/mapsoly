@@ -485,9 +485,17 @@ Wi-Fi is used when available; if it lies further than
 
 ## 7. GNSS sanity check
 
-`GnssSanityChecker.check(fix, radio:)` per epoch. A fix is used for fusion
-only when the verdict is `ok` and it is not `unconfirmed`; it teaches the
-database only when it is also `settled`.
+`GnssSanityChecker.check(fix, radio:, systemRadio:)` per epoch. A fix is used
+for fusion only when the verdict is `ok` and it is not `unconfirmed`; it
+teaches the database only when it is also `settled`.
+
+The same scheme runs in the Titan 2 system (`t2-gnssd`, `t2-integrity.c`):
+its "GNSS-integrity-spec" (version 1, 2026-11-27, kept by the system's
+maintainers next to the phone's DE notes) is the reference for both, and on
+the same data both must reach the same verdict. The anomalies carry the
+spec's names (`GnssAnomaly.code`): `radio`, `uniform`, `jump`, `timejump`,
+`motion`, `still`, `clock`, and the hints `weak`, `agc`. The journal (7.5)
+writes them, so it compares directly with the system's `$PT2SP`.
 
 ### 7.1 What the field showed (2026-11-27)
 
@@ -535,21 +543,51 @@ trusted (the anchor).
 
 ### 7.3 Signatures
 
-Each is held for a while after it was last seen; any of them makes the
-verdict `suspect`. Those tied to a track's motion are dropped when a new,
-reachable track begins.
+Each is held for a while after it was last seen; any of them except the
+hints makes the verdict `suspect`. Those tied to a track's motion are
+dropped when a new, reachable track begins.
 
-| Anomaly | Condition | Held |
+| Anomaly (`code`) | Condition | Held |
 |---|---|---|
-| `impossibleMotion` | between consecutive epochs (<= 3 s apart): sideways acceleration `v * turn / dt` above 15 m/s^2 with both speeds >= 8 m/s, or speed changing faster than 12 m/s^2 | 45 s |
-| `motionMismatch` | reported speed >= 5 m/s while the device has lain still for 8 s (Android accelerometer); or differing from the vehicle's own speed (OBD) by more than max(8 m/s, 40 %) for 5 epochs | 20 s |
-| `radioMismatch` | distance to the radio estimate above the limit for 10 s without one agreement. The fix compared is the one nearest in time to the scan. Wi-Fi-grade estimate (not cells, more than one transmitter, accuracy <= 150 m): `3 * (accGnss + accRadio) + 300 m + v * (lag + 10 s)`. Coarse: `max(5 * accRadio, 5 km) + v * (lag + 10 s)` | 60 s, cleared by the first agreement |
-| `uniformCn0` | >= 6 satellites with C/N0 and standard deviation < 1.5 dB-Hz for 3 epochs | 20 s |
-| `weakSignal` | strongest satellite < 22 dB-Hz, or the fix lost abruptly with dead signals | jamming hint only, never `suspect` |
+| `impossibleMotion` (`motion`) | between consecutive epochs (<= 3 s apart): sideways acceleration `v * turn / dt` above 15 m/s^2 with both speeds >= 8 m/s, or speed changing faster than 12 m/s^2; or 5 epochs in a row the Doppler speed differs from the speed the positions imply (`d / max(dt, 0.5 s)`) by more than `max(8 m/s, 40 %)`, where `max(d, v * dt) > 2 * (acc1 + acc2)`. Not judged on the first 3 fixes after a silence (the receiver's first speeds are noise: 34 m/s on a Titan 2 lying still) | 45 s |
+| `motionMismatch` (`still`) | the device has lain still for 8 s (accelerometer: Android, the Titan 2 system's `DeviceStill`, or the `$PT2SP` rest flag) while the receiver reports >= 5 m/s or is further than `50 m + 3 * (acc + accRest)` from where it was when the device came to rest; or the speed differs from the vehicle's own (OBD) by more than `max(8 m/s, 40 %)` for 5 epochs | 20 s |
+| `radioMismatch` (`radio`) | distance to the radio estimate above the limit for 10 s without one agreement. The fix compared is the one nearest in time to the scan. Wi-Fi-grade estimate (not cells, more than one transmitter, accuracy <= 150 m): `3 * (accGnss + accRadio) + 300 m + v * (lag + 10 s)`. Coarse: `max(5 * accRadio, 5 km) + v * (lag + 10 s)`. Own estimates up to 45 s old; without one, the system's network position up to 15 min old, always as coarse | 60 s, cleared by the first agreement |
+| `uniformCn0` (`uniform`) | >= 6 satellites with C/N0 and standard deviation < 1.5 dB-Hz for 3 epochs: those used in the fix (or all with a signal) together, **or those of any one constellation and signal** | 20 s |
+| `clockMismatch` (`clock`) | the receiver's time more than 3 s off network time (Android 13+: `SystemClock.currentNetworkTimeClock`; on the Titan 2 the system checks against NTP and says so in `$PT2SP`) | 20 s |
+| `weakSignal` (`weak`) | strongest satellite < 22 dB-Hz, or the fix lost abruptly with dead signals | hint only, never `suspect` |
+| `jamming` (`agc`) | 10 epochs in a row: a MediaTek L1 gain index of 13 (the engine's own jamming threshold) not in mode 3, or its indicator `$PMTKSPF` >= 2; on Android (gain control levels only) the L1 level more than 6 dB below its 5-minute median while L5 does not drop | hint only, never `suspect` |
+
+Per constellation, because the levels of constellations differ: on 27.11 the
+spoofed satellites spread 2.4 dB-Hz altogether and 0.7-1.1 within each. The
+first version looked at the mix only and never saw it: on two recordings of
+2026-12-01 it let 14 of 60 and 47 of 171 spoofed epochs through and caught
+the rest only by their corners, after 11 and 37 s. Now both are suspect from
+the 3rd-4th epoch, 95-98 % of epochs, as the system found them (`$PT2SP` in
+the same recordings; `tool/replay_nmea.dart` compares the two).
 
 A fresh track (< 45 s) that the radio estimate disagrees with is
 `unconfirmed` while the 10 s run; an established one keeps feeding the
 filter until the mismatch is confirmed.
+
+**The system's verdict as an input** (Titan 2, `$PT2SP` after each epoch on
+`/run/t2-gnss/nmea-raw.sock`; `gnss_reports.dart`). The system has inputs
+this app lacks (GeoClue's network position, its accelerometer, NTP): when it
+finds the fixes suspect for `radio`, `still` or `clock`, so does this check.
+`uniform`, `motion` and `jump` are computed the same way here and are not
+taken over. Its rest flag feeds the still check, its interference fields the
+`agc` hint, and the constellations it has excluded are shown in the location
+sheet. The report follows its epoch, so it acts from the next one.
+
+Two places where this check and the spec part (both proposed to the
+system's maintainers):
+
+* The first 3 fixes are skipped only after a silence (a receiver start),
+  not after every break of the track: otherwise a spoofer that jumps now and
+  then within reach of the anchor would get three unchecked fixes after each
+  jump (the recorded loop then let go after 72 s).
+* For `still` by distance the reference is where the device came to rest,
+  not the latest trusted fix: a position that creeps away slowly is trusted
+  fix by fix, and the latest one is always near.
 
 ### 7.4 What the engine does with it
 
@@ -562,15 +600,23 @@ filter until the mismatch is confirmed.
   restarted, from the radio estimate or from the anchor before that track
   with a radius grown by the time gone by.
 
-Limits. A spoofer that puts the receiver within reach of the anchor and
-moves it like a car is told only by the radio estimate, the motion sensors
-or OBD; with none of them it is followed. On Linux there is no stillness
-input yet. Thresholds for `uniformCn0` are still from typical values.
+**Re-planning.** A route is not planned again at every departure: the
+first is planned at once, the next no sooner than 10 s later, doubling up to
+2 min while departures keep coming (27.11, before the check: the routing
+engine at 0.9 of a core for 38 min under a spoofer, a phone too hot to
+charge). The map says "GPS подменён · по сети" while the satellites are not
+believed, by this check or the system's.
+
+Limits. A spoofer that puts the receiver within reach of the anchor, moves
+it like a car and gives every constellation a believable spread of levels is
+told only by the radio estimate, the motion sensors, OBD or the clock; with
+none of them it is followed.
 
 ### 7.5 Journal
 
-`PositionJournal` writes one CSV line per epoch (fix, verdict, anomalies,
-radio estimate, output) to a file on the device: `MAPSOLY_POS_LOG=<file>`,
+`PositionJournal` writes one CSV line per epoch (fix, verdict, anomalies by
+their shared names, radio estimate, output, the system's verdict and
+anomalies from `$PT2SP`) to a file on the device: `MAPSOLY_POS_LOG=<file>`,
 or a file `positioning-journal.on` next to the database (journal:
 `positioning-journal.csv` beside it, 20 MB, one previous file kept). Off by
 default because it is a track; lines written in a privacy zone carry no
@@ -625,19 +671,15 @@ All database access is synchronous on the calling isolate (lookups of one
 scan are well under a millisecond; imports yield to the event loop every few
 thousand rows).
 
-## 10. State on the Titan 2 (2026-11-27)
-
-With today's permissions the app cannot produce a position on the phone:
+## 10. State on the Titan 2 (2026-12-07)
 
 | Input | State |
 |---|---|
 | Wi-Fi scan | works (NetworkManager, percent only, new data every ~8-15 s) |
-| Wi-Fi positions | the APs around the test location are unknown to Apple and beaconDB; they must be wardriven or imported |
-| Cells | no data for `serlk` (section 2.2) |
-| Cell positions | 1 of the 2 serving cells known to beaconDB (±968 m) |
-| GNSS | service not running, socket absent |
+| Wi-Fi positions | own database from wardriving; Apple / beaconDB know few APs here |
+| Cells | `GetCellInfo` (serving and neighbours, TA, RSRP) and `GetLocation` work for the session user (polkit rules for the plugdev group) |
+| GNSS | `t2-gnss` runs: `/run/t2-gnss/nmea.sock` (filtered by the system's spoofing check) and `/run/t2-gnss/nmea-raw.sock` (everything, plus `$PT2SP`); the app reads the raw one. Either connection switches the receiver on |
+| System's network position | `NetworkReference` of `org.titan2.Gnss1` (GeoClue, 3GPP/Wi-Fi, ±50-968 m, every 10 min): compared with the satellites when the own database has nothing; used as a position while under 3 min old |
+| Device at rest | `DeviceStill` of `org.titan2.Gnss1` (signals, no polling); the app's own accelerometer reading only where that service is missing |
+| Spoofing | real in this area (section 7.1); the system filters and reports it, the app checks for itself as well |
 | BLE | not implemented |
-
-The true position of the phone could not be established independently, so
-no real-world position error has been measured. The only real fix obtained
-is the beaconDB answer for the Tele2 serving cell (±968 m).

@@ -6,6 +6,7 @@ export 'engine_notifier.dart';
 export 'estimator.dart';
 export 'fusion.dart';
 export 'geo.dart';
+export 'gnss_reports.dart';
 export 'gnss_sanity.dart';
 export 'importers.dart';
 export 'journal.dart';

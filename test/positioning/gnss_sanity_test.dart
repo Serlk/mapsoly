@@ -285,10 +285,11 @@ void main() {
           isTrue,
         );
       }
-      // Small wander while parked is fine too.
+      // Small wander while parked is fine too. (Steps within twice the
+      // accuracies are not held against the receiver's zero speed.)
       final d = GnssSanityChecker();
       for (var t = 0; t < 30; t++) {
-        expect(d.check(fix(t, east: t.isEven ? 0 : 25)).usable, isTrue);
+        expect(d.check(fix(t, east: t.isEven ? 0 : 15)).usable, isTrue);
       }
     });
   });

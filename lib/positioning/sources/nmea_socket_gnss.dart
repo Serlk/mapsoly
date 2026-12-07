@@ -1,11 +1,12 @@
-/// GNSS source reading raw NMEA from a unix stream socket (on the Titan 2:
-/// `/run/t2-gnss/nmea.sock`).
+/// GNSS source reading NMEA from a unix stream socket (on the Titan 2:
+/// `/run/t2-gnss/nmea-raw.sock`, else `/run/t2-gnss/nmea.sock`).
 library;
 
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../gnss_reports.dart';
 import '../models.dart';
 import '../nmea.dart';
 import 'sources.dart';
@@ -15,23 +16,40 @@ import 'sources.dart';
 /// missing socket, permission denied, service restart or a silent stream
 /// (no data for [silenceTimeout]).
 ///
-/// UNVERIFIED against the real service: on 2026-11-26 `t2-gnss` was not
-/// running and `/run/t2-gnss` did not exist. Tested against a local unix
-/// socket server replaying NMEA.
-class NmeaSocketGnssSource implements GnssSource {
+/// The Titan 2 offers two sockets. `nmea.sock` is filtered by the system's
+/// own spoofing check: a position it doubts is not in it at all, so this
+/// app's check would see "no fix" and could not judge. `nmea-raw.sock` has
+/// everything the receiver says, followed after each epoch by the system's
+/// verdict (`$PT2SP`). The raw one is taken where it exists; its reports,
+/// and the interference lines of MediaTek receivers, come out on
+/// [reports]. Either connection switches the receiver on.
+class NmeaSocketGnssSource implements GnssSource, GnssReportSource {
   NmeaSocketGnssSource({
-    this.path = '/run/t2-gnss/nmea.sock',
+    String? path,
+    List<String>? paths,
     this.maxBackoff = const Duration(seconds: 15),
     this.silenceTimeout = const Duration(seconds: 10),
     NmeaParser? parser,
-  }) : _parser = parser ?? NmeaParser();
+  }) : paths = path != null ? [path] : (paths ?? defaultPaths),
+       _parser = parser ?? NmeaParser();
 
-  final String path;
+  static const defaultPaths = [
+    '/run/t2-gnss/nmea-raw.sock',
+    '/run/t2-gnss/nmea.sock',
+  ];
+
+  /// The sockets to try, the first that exists is used.
+  final List<String> paths;
+
+  /// The socket connected to last.
+  String get path => _path ?? paths.first;
+  String? _path;
   final Duration maxBackoff;
   final Duration silenceTimeout;
   final NmeaParser _parser;
 
   final _controller = StreamController<GnssFix>.broadcast();
+  final _reports = StreamController<GnssReport>.broadcast();
   Socket? _socket;
   StreamSubscription<String>? _sub;
   Timer? _retry;
@@ -44,6 +62,9 @@ class NmeaSocketGnssSource implements GnssSource {
 
   @override
   Stream<GnssFix> get fixes => _controller.stream;
+
+  @override
+  Stream<GnssReport> get reports => _reports.stream;
 
   @override
   bool get connected => _socket != null;
@@ -94,11 +115,16 @@ class NmeaSocketGnssSource implements GnssSource {
   Future<void> _connect() async {
     if (!_running || _socket != null) return;
     try {
-      if (FileSystemEntity.typeSync(path) == FileSystemEntityType.notFound) {
-        lastError = 'socket $path does not exist';
+      final path = paths.firstWhere(
+        (p) => FileSystemEntity.typeSync(p) != FileSystemEntityType.notFound,
+        orElse: () => '',
+      );
+      if (path.isEmpty) {
+        lastError = 'socket ${paths.join(' / ')} does not exist';
         _scheduleRetry();
         return;
       }
+      _path = path;
       final socket = await Socket.connect(
         InternetAddress(path, type: InternetAddressType.unix),
         0,
@@ -119,6 +145,11 @@ class NmeaSocketGnssSource implements GnssSource {
             (line) {
               _backoff = const Duration(seconds: 1);
               _armSilence();
+              final report = GnssReport.parse(line);
+              if (report != null) {
+                if (!_reports.isClosed) _reports.add(report);
+                return;
+              }
               final fix = _parser.addLine(line);
               if (fix != null && !_controller.isClosed) _controller.add(fix);
             },
@@ -142,5 +173,6 @@ class NmeaSocketGnssSource implements GnssSource {
   Future<void> dispose() async {
     await stop();
     await _controller.close();
+    await _reports.close();
   }
 }

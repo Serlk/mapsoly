@@ -9,6 +9,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import '../../platform/android_bridge.dart';
+import '../gnss_reports.dart';
 import '../location_access.dart';
 import '../models.dart';
 import 'sources.dart';
@@ -63,6 +64,13 @@ GnssFix fixFromAndroid(Map<Object?, Object?> event, DateTime now) {
   ];
   final lat = number('lat'), lon = number('lon');
   final time = (event['time'] as num?)?.toInt();
+  // The network's time when the fix was taken; on the same footing as
+  // receivedAt (which is `at` when that was believed).
+  final net = (event['net'] as num?)?.toInt();
+  final atMs = (event['at'] as num?)?.toInt();
+  final DateTime? networkTime = net == null || atMs == null
+      ? null
+      : receivedAt.add(Duration(milliseconds: net - atMs)).toUtc();
   final speed = number('speed');
   return GnssFix(
     valid: lat != null && lon != null,
@@ -82,7 +90,23 @@ GnssFix fixFromAndroid(Map<Object?, Object?> event, DateTime now) {
         ? null
         : satellites.where((s) => s.used).length,
     satellites: satellites,
+    networkTime: networkTime,
   );
+}
+
+/// The side information in one event of the location stream: the gain
+/// control levels (`agc`) or a MediaTek interference line (`nmea`); null for
+/// a fix or a satellite report.
+@visibleForTesting
+GnssReport? reportFromAndroid(Map<Object?, Object?> event) {
+  final agc = event['agc'];
+  if (agc is List && agc.length >= 2) {
+    final l1 = (agc[0] as num?)?.toDouble(), l5 = (agc[1] as num?)?.toDouble();
+    return JammingSample(l1Db: l1, l5Db: l5, android: true);
+  }
+  final line = event['nmea'];
+  if (line is String) return GnssReport.parse(line);
+  return null;
 }
 
 /// Satellite fixes on Android, with the location permission that guards
@@ -92,7 +116,8 @@ GnssFix fixFromAndroid(Map<Object?, Object?> event, DateTime now) {
 /// not asked about again until the user chooses to through [request]. The
 /// state is looked at again whenever the app comes back to the front, since
 /// both the permission and the system's location switch change outside it.
-class AndroidGnssSource implements GnssSource, LocationAccess {
+class AndroidGnssSource
+    implements GnssSource, GnssReportSource, LocationAccess {
   AndroidGnssSource({
     MethodChannel channel = androidChannel,
     EventChannel events = const EventChannel('mapsoly/android/location'),
@@ -107,6 +132,10 @@ class AndroidGnssSource implements GnssSource, LocationAccess {
   final AndroidPermissions _permissions;
   final DateTime Function() _now;
   final _fixes = StreamController<GnssFix>.broadcast();
+  final _reports = StreamController<GnssReport>.broadcast();
+
+  @override
+  Stream<GnssReport> get reports => _reports.stream;
   final _state = ValueNotifier(LocationAccessState.unknown);
   StreamSubscription<Object?>? _sub;
   AppLifecycleListener? _lifecycle;
@@ -214,6 +243,11 @@ class AndroidGnssSource implements GnssSource, LocationAccess {
     _sub = _events.receiveBroadcastStream().listen(
       (event) {
         if (event is! Map || _fixes.isClosed) return;
+        if (event.containsKey('agc') || event.containsKey('nmea')) {
+          final report = reportFromAndroid(event);
+          if (report != null && !_reports.isClosed) _reports.add(report);
+          return;
+        }
         if (event['off'] == true) {
           // The satellite provider went away; whether that is the whole
           // system's location switch is a separate question.
@@ -244,6 +278,7 @@ class AndroidGnssSource implements GnssSource, LocationAccess {
   Future<void> dispose() async {
     await stop();
     await _fixes.close();
+    await _reports.close();
     _state.dispose();
   }
 }

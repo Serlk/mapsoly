@@ -24,8 +24,11 @@ class PositioningNotifier extends ChangeNotifier {
           'system gnss: ${verdict.state} ${verdict.reason.split(':').first}',
         );
       }
+      final flipped = verdict.suspect != (systemGnss?.suspect ?? false);
       systemGnss = verdict;
       details.notifyListeners();
+      // The map shows whether the satellites are being doubted.
+      if (flipped) notifyListeners();
     }, onError: (Object _) {});
     _sub = engine.statusStream.listen((status) {
       _logGnssHealth(status.gnssHealth);

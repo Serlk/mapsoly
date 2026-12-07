@@ -16,6 +16,7 @@ import 'online/resolver.dart';
 import 'sources/android_gnss.dart';
 import 'sources/android_radio.dart';
 import 'sources/android_stillness.dart';
+import 'sources/linux_gnss_service.dart';
 import 'sources/linux_stillness.dart';
 
 /// An engine and, where reading the position takes the user's consent, the
@@ -90,7 +91,14 @@ PlatformPositioning? createPlatformPositioning({
     )..journal = PositionJournal.requested(dbPath);
     return PlatformPositioning(
       engine,
-      stationary: StationaryFeeder(engine, states: () => IioStillness().states),
+      // The system's own "lies still" where it has one (Titan 2), else
+      // the accelerometer read here.
+      stationary: StationaryFeeder(
+        engine,
+        states: () => Titan2GnssService().deviceStill(
+          fallback: () => IioStillness().states,
+        ),
+      ),
     );
   }
   if (Platform.isAndroid) {

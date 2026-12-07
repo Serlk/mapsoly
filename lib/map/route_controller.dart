@@ -102,6 +102,43 @@ class RouteController extends ChangeNotifier {
   RouteProgress? _progress;
   CameraAlerter? _cameras;
   final _offRoute = OffRouteDetector();
+
+  /// When the route was last planned again because the car left it, and
+  /// the least time before the next such planning.
+  DateTime? _rerouted;
+  Duration _reroutePause = rerouteMinPause;
+
+  /// A route planned again is given at least this long; each new departure
+  /// soon after the last doubles it, up to [rerouteMaxPause]. Under a
+  /// spoofer or a jumping position the planner would otherwise run without
+  /// a break (27.11: the routing engine at 0.9 of a core for 38 minutes, a
+  /// phone too hot to charge).
+  /// The clock of the re-planning pauses (tests replace it).
+  DateTime Function() clock = DateTime.now;
+
+  static const rerouteMinPause = Duration(seconds: 10);
+  static const rerouteMaxPause = Duration(minutes: 2);
+
+  /// Whether a departure from the route comes too soon after the last
+  /// re-planning to plan again; noted as a departure either way.
+  bool _rerouteTooSoon() {
+    final now = clock();
+    final last = _rerouted;
+    if (last != null && now.difference(last) < _reroutePause) {
+      // Asked again later, if the car is still off the route then.
+      _offRoute.reset();
+      return true;
+    }
+    if (last != null && now.difference(last) < rerouteMaxPause * 2) {
+      final doubled = _reroutePause * 2;
+      _reroutePause = doubled > rerouteMaxPause ? rerouteMaxPause : doubled;
+    } else {
+      _reroutePause = rerouteMinPause;
+    }
+    _rerouted = now;
+    return false;
+  }
+
   final _clock = Stopwatch()..start();
   double? _speedKmh;
   bool _speeding = false;
@@ -339,7 +376,7 @@ class RouteController extends ChangeNotifier {
     final route = selected, tracker = _tracker;
     if (route == null || tracker == null) return;
     final progress = _progress = tracker.match(p);
-    if (_offRoute.update(progress.lateralM, accuracyM)) {
+    if (_offRoute.update(progress.lateralM, accuracyM) && !_rerouteTooSoon()) {
       // Continue from here to the stops that are still ahead.
       final ahead = _stops.length - _legEnds.length + _reached;
       _stops = [
