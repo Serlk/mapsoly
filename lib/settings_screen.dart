@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'map/location_sheet.dart';
 import 'map/point_picker.dart';
 import 'map/ui_kit.dart';
+import 'link/link_service.dart';
+import 'link/link_widgets.dart';
 import 'obd/obd_service.dart';
 import 'obd/obd_widgets.dart';
 import 'positioning/positioning.dart';
@@ -30,6 +32,7 @@ class SettingsScreen extends StatelessWidget {
     required this.traffic,
     required this.positioning,
     required this.obd,
+    this.link,
     required this.onOpenPacks,
     this.showSensors = false,
     this.showMapResolution = false,
@@ -47,6 +50,9 @@ class SettingsScreen extends StatelessWidget {
 
   /// Null until the adapter service has started.
   final ObdService? obd;
+
+  /// Mapsoly Link accessories; null where they are not offered (tests).
+  final LinkService? link;
   final VoidCallback onOpenPacks;
 
   /// Offers the choice of sensors (Linux; Android needs none).
@@ -196,6 +202,7 @@ class SettingsScreen extends StatelessWidget {
             traffic,
             positioning,
             obd,
+            link,
             user.places,
             user.zones,
           ]),
@@ -412,6 +419,24 @@ class SettingsScreen extends StatelessWidget {
                           ),
                         ),
                 ),
+                if (link != null)
+                  BigRow(
+                    icon: Icons.devices_other_outlined,
+                    title: 'Устройства Mapsoly',
+                    subtitle: linkSummary(settings, link!),
+                    onTap: () => _push(
+                      context,
+                      (_) => SubPage(
+                        title: 'Устройства Mapsoly',
+                        child: SingleChildScrollView(
+                          child: LinkSettingsSection(
+                            settings: settings,
+                            service: link!,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 const SectionHeader('Данные'),
                 BigRow(
                   icon: Icons.folder_outlined,

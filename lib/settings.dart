@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'link/link_service.dart';
 import 'map/position_arrow.dart';
 import 'obd/obd_service.dart';
 import 'positioning/sources/linux_compass.dart';
@@ -41,6 +42,7 @@ class AppSettings extends ChangeNotifier {
   bool _wardriving = false;
   String? _catalogUrl;
   ObdConfig _obd = const ObdConfig();
+  LinkConfig _link = const LinkConfig();
   double? _zoom;
   bool _drive3d = true;
   bool _smoothDrive = true;
@@ -208,6 +210,15 @@ class AppSettings extends ChangeNotifier {
     _changed();
   }
 
+  /// Mapsoly Link accessories (the Mini) and what is taken from them.
+  LinkConfig get link => _link;
+
+  set link(LinkConfig value) {
+    if (value == _link) return;
+    _link = value;
+    _changed();
+  }
+
   /// Last map position, null on first launch.
   LatLng? get center => _center;
   double? get zoom => _zoom;
@@ -261,6 +272,10 @@ class AppSettings extends ChangeNotifier {
         if (obd is Map<String, dynamic>) {
           settings._obd = ObdConfig.fromJson(obd);
         }
+        final link = json['link'];
+        if (link is Map<String, dynamic>) {
+          settings._link = LinkConfig.fromJson(link);
+        }
         final catalog = json['catalogUrl'];
         if (catalog is String && catalog.isNotEmpty) {
           settings._catalogUrl = catalog;
@@ -310,6 +325,7 @@ class AppSettings extends ChangeNotifier {
             'tilted': _tilted,
             if (_catalogUrl != null) 'catalogUrl': _catalogUrl,
             'obd': _obd.toJson(),
+            'link': _link.toJson(),
             if (_center != null) ...{
               'lat': _center!.latitude,
               'lon': _center!.longitude,

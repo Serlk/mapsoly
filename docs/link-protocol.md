@@ -4,8 +4,10 @@ Mapsoly talks to devices around it — the Mini display, the vehicle Bridge,
 anything later — in one line protocol, whatever carries it: Bluetooth LE, USB
 serial, a Unix socket on the Linux phone, TCP. The idea is the system GNSS
 service's (`nmea.sock`): small text lines anyone can read, write, record and
-replay. Status: the Mini v0.3 implements its side (2026-12-09); the Bridge,
-Mapsoly and the Linux service do not yet (section 6).
+replay. Status (2026-12-09): the Mini v0.4 implements its side; Mapsoly has
+the module (`lib/link/`: BLE on Android and on Linux through BlueZ, USB
+serial, TCP) and takes the Mini's Wi-Fi sweeps into positioning; the Bridge
+and the Linux link service do not yet (section 6).
 
 ## 1. Lines
 
@@ -30,7 +32,7 @@ $MLxxx,field,field,...*hh\r\n
 
 | Transport | Where | Carried how |
 |---|---|---|
-| BLE GATT | Mini, Bridge, phones | service `7c710000-31b7-4a2d-98c1-5a6f6c790001`; TX `7c710001-…` (notify + read: device to app), RX `7c710002-…` (write / write without response: app to device). A line may span several writes or notifications: the receiver reassembles up to `\n`. MTU 247 asked for. |
+| BLE GATT | Mini, Bridge, phones | service `7c710000-31b7-4a2d-98c1-5a6f6c790001`; TX `7c710001-…` (notify + read: device to app), RX `7c710002-…` (write / write without response: app to device). A line may span several writes or notifications: the receiver reassembles up to `\n`; the sender cuts lines to the ATT MTU − 3. MTU 247 asked for. The advertisement carries the service UUID, the scan response the name. Finding devices: filter on the UUID yourself (BlueZ 5.87's discovery filter by a 128-bit UUID misses them). |
 | USB serial (CDC) | Mini, Bridge | 115200 baud nominal; the same lines both ways. |
 | Unix stream socket | Linux phone | `/run/mapsoly-link/link.sock` (section 5). Every client gets every device line; a line a client writes goes to the device it names. |
 | TCP | anything with Wi-Fi | port 7470, same as the socket. |
@@ -47,12 +49,13 @@ Device to app:
 
 | Message | Fields | When |
 |---|---|---|
-| `MLHEL` | protocol version (1), kind (`mini`, `bridge`), name, firmware version, what it has (`imu+bat+rtc+disp+bzz+veh`, `can+obd`) | on connect, on request, every 30 s |
+| `MLHEL` | protocol version (1), kind (`mini`, `bridge`), name, firmware version, what it has (`imu+bat+rtc+disp+bzz+veh+wifi`, `can+obd`) | on connect, on request, every 30 s |
 | `MLBAT` | mV, % (0-100), `dis` / `chg` | every 10 s |
 | `MLSTL` | 1 lying still, 0 not | on change |
 | `MLIMU` | ms, ax, ay, az (g), gx, gy, gz (°/s, rest bias removed) | at the rate asked by `MLSUB` (default: off) |
 | `MLVEH` | ms, speed (km/h), RPM, coolant (°C), ECU voltage (V), load (%) | 2 Hz while fresh |
 | `MLCAN` | ms, id (hex), flags (bit 0 extended, 1 RTR), data (hex) | raw frame samples, Bridge only |
+| `MLWIF` | ms, sweep number, part, parts, then access points `bssid:dBm:channel` (bssid as 12 hex digits), strongest first | a Wi-Fi sweep, while asked for (`MLSUB,WIF,1`) |
 | `MLTIM` | ISO local time of the device's clock | every 60 s when set |
 | `MLSYS` | `sleep` / `awake` | before and after it sleeps |
 | `MLPNG` | — | answer to `MLPNG` |
@@ -67,7 +70,7 @@ App to device:
 | `MLGPS` | `ok` / `suspect` / `nofix` | "GPS spoofed" warning |
 | `MLTIM` | ISO local time | sets the device's clock |
 | `MLBZZ` | ms (20-600) | one beep |
-| `MLSUB` | stream (`IMU`), rate (Hz, 0-50) | starts or stops a stream |
+| `MLSUB` | stream (`IMU`: rate in Hz, 0-50; `WIF`: 1 on, 0 off) | starts or stops a stream |
 | `MLPNG` | — | keep-alive |
 
 Maneuvers: `straight`, `left`, `right`, `slight_left`, `slight_right`,
@@ -77,6 +80,22 @@ Maneuvers: `straight`, `left`, `right`, `slight_left`, `slight_right`,
 USB only, for development: `MLDBG` (state), `MLSCR` (the screen as raw
 RGB565 after a `$MLSCR,w,h,bytes` line), `MLPAG` (next page), `MLCFG,key,value`
 (`sleep`, `demo`, `ru`, `radio`), `MLBEN` (drawing benchmark).
+
+**Wi-Fi sweeps** (`MLWIF`). The Mini listens passively (it sends nothing,
+so it gives away no address of its own) on channels 1-13 for 120 ms each.
+With Bluetooth on, the radio is shared and a sweep takes 3.1 s (1.6 s
+without; measured, whatever the advertising interval). A sweep goes out in
+parts of at most 10 access points (60 at most), each `$MLWIF` line complete
+in itself; the receiver takes the sweep when the last part has come and
+drops it when one is missing. A sweep with nothing heard is one line with
+no access points. Networks named `…_nomap` or `…_optout` are left out. Lying
+still for a minute (a parked car), the Mini sweeps once every 30 s and
+switches Wi-Fi off in between; a new `MLSUB,WIF,1` asks for one at once.
+
+```
+$MLWIF,183220,41,1,2,02aa00000001:-57:13,02aa00000002:-85:8,...*hh
+$MLWIF,183220,41,2,2,02aa0000000b:-95:10*hh
+```
 
 Example, Mapsoly guiding to the Mini:
 ```
@@ -95,6 +114,13 @@ $MLGPS,ok*hh
   speed it carries the position through a spoofed or lost GNSS (dead
   reckoning: `addVelocitySample` with the integrated heading).
 - **Stillness** (`MLSTL`): a device that lies still in a parked car.
+- **Wi-Fi sweeps** (`MLWIF`, Mini): access points with measured dBm every
+  ~3 s, where the phone is allowed a scan every 15 s (Linux NetworkManager)
+  or ~30 s (Android). `MergedWifiScanner` puts them together with the
+  phone's own scan (each access point once, the device's reading unless the
+  phone's is clearly fresher; the phone's 5 GHz networks stay) and the
+  engine reads it at every sweep, not only on its 5 s timer. The same list
+  feeds wardriving when it is on. A switch in Settings → Mapsoly devices.
 - **A display** for the turn, the speed against the limit and the GPS state,
   where the phone is out of sight.
 
@@ -119,7 +145,7 @@ Until then Mapsoly can talk BLE itself through BlueZ (D-Bus), as on Android.
 
 | Part | Work |
 |---|---|
-| Mini | done in v0.3 (BLE server, USB serial, the messages above, pairing on screen) |
+| Mini | done in v0.4 (BLE server, USB serial, the messages above, pairing on screen, Wi-Fi sweeps) |
 | Bridge | the Link service next to its own (`MLHEL`, `MLVEH`, `MLCAN` from the CAN metrics), more than one client at a time (Mini and phone together), bonding |
-| Mapsoly, Dart | `lib/link/`: line parser and writer (as `proto.h`), device registry, transports: BLE on Android (Kotlin bridge) and Linux (BlueZ D-Bus), the socket on Linux when it exists. Feed `MLVEH` speed and `MLIMU` yaw into positioning; send `MLNAV`, `MLSPD`, `MLGPS`, `MLTIM` while guiding; a settings page listing devices |
+| Mapsoly, Dart | done: `lib/link/` (lines, sessions with reconnection, BLE on Android and through BlueZ with its own pairing agent, USB serial, TCP), the Wi-Fi sweeps into positioning, Settings → Mapsoly devices. To do: `MLVEH` speed and `MLIMU` yaw into positioning; `MLNAV`, `MLSPD`, `MLGPS` to the Mini while guiding; the Linux socket once it exists |
 | Linux system | the link service and socket of section 5 |

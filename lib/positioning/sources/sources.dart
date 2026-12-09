@@ -25,6 +25,13 @@ abstract class WifiScanner {
   Future<void> close();
 }
 
+/// A Wi-Fi scanner that also says when it has something new, so the
+/// engine reads it then instead of waiting for its timer (the sweeps of a
+/// Mapsoly Link device, every few seconds).
+abstract class WifiScanUpdates {
+  Stream<void> get updates;
+}
+
 /// Cellular measurement source.
 abstract class CellSource {
   String get backend;

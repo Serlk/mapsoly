@@ -181,15 +181,20 @@ class PositioningEngine {
   /// Engine with the Linux sources: NetworkManager / wpa_supplicant,
   /// ModemManager and the NMEA socket. Opens (creates) the database at
   /// [dbPath].
+  ///
+  /// [wrapWifi] may put the system's Wi-Fi scanner together with others
+  /// (the Mapsoly Link devices' sweeps).
   factory PositioningEngine.linux({
     required String dbPath,
     String? gnssSocketPath,
     PositioningConfig config = const PositioningConfig(),
+    WifiScanner Function(WifiScanner system)? wrapWifi,
   }) {
     final db = LocationDb.open(dbPath);
+    final wifi = LinuxWifiScanner();
     return PositioningEngine(
       db: db,
-      wifi: LinuxWifiScanner(),
+      wifi: wrapWifi?.call(wifi) ?? wifi,
       cells: ModemManagerCellSource(),
       gnss: NmeaSocketGnssSource(path: gnssSocketPath),
       resolver: OnlineResolver(db),
@@ -218,6 +223,7 @@ class PositioningEngine {
   bool _online;
   bool _wardriving;
   Timer? _wifiTimer, _cellTimer, _outTimer;
+  StreamSubscription<void>? _wifiUpdates;
   StreamSubscription<GnssFix>? _gnssSub;
   StreamSubscription<GnssReport>? _reportSub;
   bool _wifiBusy = false, _cellBusy = false, _onlineBusy = false;
@@ -361,6 +367,12 @@ class PositioningEngine {
       await g.start();
     }
     _wifiTimer = Timer.periodic(config.wifiScanInterval, (_) => _pollWifi());
+    // A scanner that says when it has something new (a Link device's sweep,
+    // every few seconds) is read then too, not only on the timer.
+    final w = wifi;
+    if (w is WifiScanUpdates) {
+      _wifiUpdates = (w as WifiScanUpdates).updates.listen((_) => _pollWifi());
+    }
     _cellTimer = Timer.periodic(config.cellPollInterval, (_) => _pollCells());
     _outTimer = Timer.periodic(config.outputInterval, (_) => _emit());
     unawaited(_pollWifi());
@@ -374,6 +386,8 @@ class PositioningEngine {
     if (!_running) return;
     _running = false;
     _wifiTimer?.cancel();
+    await _wifiUpdates?.cancel();
+    _wifiUpdates = null;
     _cellTimer?.cancel();
     _outTimer?.cancel();
     await _gnssSub?.cancel();

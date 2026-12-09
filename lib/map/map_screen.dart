@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:latlong2/latlong.dart';
 
 import '../debug_stats.dart';
+import '../link/link_service.dart';
 import '../obd/obd_service.dart';
 import '../obd/obd_widgets.dart';
 import '../offline/offline_map.dart';
@@ -505,6 +506,7 @@ class _MapScreenState extends State<MapScreen> implements MapServices {
     _compassSub?.cancel();
     _compass?.stop();
     _obd?.dispose();
+    if (widget.testHooks == null) unawaited(LinkService.instance.stopAll());
     _platformPositioning?.release();
     unawaited(_networkReference?.cancel());
     widget.user.guard.detach();
@@ -1082,6 +1084,10 @@ class _MapScreenState extends State<MapScreen> implements MapServices {
   /// when there is no satellite fix.
   void _startObd(PositioningEngine? engine) {
     if (!mounted) return;
+    // The accessories too, whether or not positioning started.
+    if (widget.testHooks == null) {
+      LinkService.instance.apply(widget.settings.link);
+    }
     final hooks = widget.testHooks;
     final logs = widget.user.tripLogDirectory;
     if (hooks != null ? hooks.obd == null : logs == null) return;
@@ -1115,6 +1121,9 @@ class _MapScreenState extends State<MapScreen> implements MapServices {
 
   void _applyLocationSettings() {
     _obd?.apply(widget.settings.obd);
+    if (widget.testHooks == null) {
+      LinkService.instance.apply(widget.settings.link);
+    }
     final engine = _positioning?.engine;
     if (engine == null) return;
     engine.onlineLookups = widget.settings.onlineLocation;
@@ -1870,6 +1879,7 @@ class _MapScreenState extends State<MapScreen> implements MapServices {
                                 traffic: _traffic,
                                 positioning: _positioning,
                                 obd: _obd,
+                                link: hooks == null ? LinkService.instance : null,
                                 onOpenPacks: _showPacks,
                                 showSensors: hooks == null && Platform.isLinux,
                                 showMapResolution:

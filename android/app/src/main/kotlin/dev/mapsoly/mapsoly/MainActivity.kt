@@ -40,6 +40,7 @@ class MainActivity : FlutterActivity() {
     private var compass: CompassBridge? = null
     private var stillness: StillnessBridge? = null
     private var bluetooth: BluetoothBridge? = null
+    private var link: LinkBleBridge? = null
     private var mapSurface: MapSurface? = null
     private val sound = AlertPlayer()
 
@@ -79,6 +80,7 @@ class MainActivity : FlutterActivity() {
         compass = CompassBridge(this, messenger)
         stillness = StillnessBridge(this, messenger)
         val bt = BluetoothBridge(this, messenger).also { bluetooth = it }
+        val ble = LinkBleBridge(this, messenger).also { link = it }
         val radio = RadioBridge(this)
         mapSurface = MapSurface(this, messenger)
 
@@ -134,6 +136,18 @@ class MainActivity : FlutterActivity() {
                     bt.close(call.arguments as Int)
                     result.success(null)
                 }
+                "linkScan" -> ble.scan(call.arguments as? Int ?: 8000, result)
+                "linkPair" -> ble.pair(call.arguments as String, result)
+                "linkForget" -> result.success(ble.forget(call.arguments as String))
+                "linkConnect" -> ble.connect(call.arguments as String, result)
+                "linkWrite" -> {
+                    ble.write(call.argument<Int>("id") ?: -1, call.argument<ByteArray>("data"))
+                    result.success(null)
+                }
+                "linkClose" -> {
+                    ble.close(call.arguments as Int)
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -153,6 +167,7 @@ class MainActivity : FlutterActivity() {
         compass?.stop()
         stillness?.stop()
         bluetooth?.closeAll()
+        link?.closeAll()
         mapSurface?.release()
         mapSurface = null
         sound.release()

@@ -32,6 +32,13 @@ class Permissions(private val activity: Activity) {
             } else {
                 null // BLUETOOTH is granted at install time before Android 12
             }
+        // Finding Link devices: a BLE scan (location before Android 12).
+        "bluetoothScan" ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+            } else {
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            }
         else -> throw IllegalArgumentException("unknown permission: $kind")
     }
 

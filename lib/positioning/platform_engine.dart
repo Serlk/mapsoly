@@ -6,6 +6,8 @@ import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 
+import '../link/link_service.dart';
+import '../link/link_wifi.dart';
 import 'engine.dart';
 import 'journal.dart';
 import 'estimator.dart';
@@ -18,6 +20,7 @@ import 'sources/android_radio.dart';
 import 'sources/android_stillness.dart';
 import 'sources/linux_gnss_service.dart';
 import 'sources/linux_stillness.dart';
+import 'sources/sources.dart';
 
 /// An engine and, where reading the position takes the user's consent, the
 /// handle to ask for it.
@@ -88,6 +91,7 @@ PlatformPositioning? createPlatformPositioning({
     final engine = PositioningEngine.linux(
       dbPath: dbPath,
       config: config ?? const PositioningConfig(),
+      wrapWifi: _withLinkDevices,
     )..journal = PositionJournal.requested(dbPath);
     return PlatformPositioning(
       engine,
@@ -106,7 +110,7 @@ PlatformPositioning? createPlatformPositioning({
     final db = LocationDb.open(dbPath);
     final engine = PositioningEngine(
       db: db,
-      wifi: AndroidWifiScanner(),
+      wifi: _withLinkDevices(AndroidWifiScanner()),
       cells: AndroidCellSource(),
       gnss: gnss,
       resolver: OnlineResolver(db),
@@ -121,3 +125,11 @@ PlatformPositioning? createPlatformPositioning({
   }
   return null;
 }
+
+/// The phone's own scans plus the sweeps of the Mapsoly Link devices
+/// (the Mini scans every ~3 s where the phone is allowed one in 15-30 s).
+WifiScanner _withLinkDevices(WifiScanner system) => MergedWifiScanner(
+  system,
+  LinkService.instance.wifi,
+  enabled: () => LinkService.instance.wifiForPositioning,
+);

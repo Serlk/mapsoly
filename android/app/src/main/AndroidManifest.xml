@@ -21,6 +21,13 @@
          scan permission. BLUETOOTH is the pre-Android 12 name. -->
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+    <!-- Mapsoly Link accessories (the Mini) over Bluetooth LE: finding them
+         needs a scan. Only for that, never to derive a position, hence
+         neverForLocation; before Android 12 a scan needs BLUETOOTH_ADMIN
+         and the location permission the app already asks for. -->
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
     <!-- None of these is required to install: the app is a map first. -->
     <uses-feature android:name="android.hardware.location.gps" android:required="false"/>
     <uses-feature android:name="android.hardware.bluetooth" android:required="false"/>

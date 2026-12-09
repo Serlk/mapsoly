@@ -70,7 +70,8 @@ class SerialObdTransport implements ObdTransport {
     if (stty.exitCode != 0) {
       throw FileSystemException('stty failed: ${stty.stderr}'.trim(), path);
     }
-    final file = await File(path).open(mode: FileMode.append);
+    // Not append: seeking a tty fails (ESPIPE); truncating one is a no-op.
+    final file = await File(path).open(mode: FileMode.writeOnly);
     final reader = await File(path).open();
     final input = StreamController<List<int>>();
     final transport = SerialObdTransport._(file, input);
